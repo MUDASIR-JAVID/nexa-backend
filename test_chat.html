@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Nexa Live Chat & AI Swarm Tester</title>
+    <style>
+        body { font-family: Arial, sans-serif; max-width: 650px; margin: 30px auto; background: #121212; color: #fff; }
+        #chat-box { height: 350px; overflow-y: auto; border: 1px solid #333; padding: 15px; background: #1e1e1e; border-radius: 8px; margin-bottom: 15px; }
+        .msg { margin-bottom: 10px; padding: 8px 12px; border-radius: 6px; }
+        .user { background: #005c4b; text-align: right; }
+        .agent { background: #2a2f32; border-left: 4px solid #00a884; }
+        .controls { display: flex; gap: 10px; margin-bottom: 15px; }
+        input { padding: 10px; border-radius: 5px; border: 1px solid #444; background: #2a2a2a; color: #fff; }
+        button { padding: 10px 18px; border: none; border-radius: 5px; background: #00a884; color: #fff; cursor: pointer; font-weight: bold; }
+        button:hover { background: #008f6f; }
+    </style>
+</head>
+<body>
+    <h2>🚀 Nexa Real-Time Chat & AI Swarm</h2>
+
+    <div class="controls">
+        <input type="number" id="roomId" value="1" placeholder="Room ID" style="width: 80px;">
+        <input type="number" id="userId" value="10" placeholder="User ID" style="width: 80px;">
+        <button onclick="connectWS()">Connect</button>
+        <span id="status" style="align-self: center; color: #ff6b6b;">Disconnected</span>
+    </div>
+
+    <div id="chat-box"></div>
+
+    <div class="controls">
+        <input type="text" id="msgInput" placeholder="Message likho (e.g. @Researcher labeling amount kitna hai?)" style="flex: 1;">
+        <button onclick="sendMessage()">Send</button>
+    </div>
+
+    <script>
+        let ws;
+
+        function connectWS() {
+            const roomId = document.getElementById("roomId").value;
+            const userId = document.getElementById("userId").value;
+            ws = new WebSocket(`ws://127.0.0.1:8000/ws/${roomId}/${userId}`);
+
+            ws.onopen = () => {
+                document.getElementById("status").innerText = "Connected ✅";
+                document.getElementById("status").style.color = "#00a884";
+            };
+
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                const chatBox = document.getElementById("chat-box");
+                const div = document.createElement("div");
+
+                if (data.sender_type === "agent") {
+                    div.className = "msg agent";
+                    div.innerHTML = `<strong>${data.agent_name}</strong><br>${data.content.replace(/\n/g, "<br>")}`;
+                } else {
+                    div.className = "msg user";
+                    div.innerHTML = `<strong>User ${data.sender_id}</strong><br>${data.content}`;
+
+                    // Store-and-Forward ACK wapis bhejna
+                    if (data.id) {
+                        ws.send(JSON.stringify({ type: "ack", message_id: data.id }));
+                    }
+                }
+
+                chatBox.appendChild(div);
+                chatBox.scrollTop = chatBox.scrollHeight;
+            };
+
+            ws.onclose = () => {
+                document.getElementById("status").innerText = "Disconnected ❌";
+                document.getElementById("status").style.color = "#ff6b6b";
+            };
+        }
+
+        function sendMessage() {
+            const input = document.getElementById("msgInput");
+            if (ws && input.value.trim() !== "") {
+                ws.send(JSON.stringify({ type: "message", content: input.value }));
+                input.value = "";
+            }
+        }
+    </script>
+</body>
+</html>
