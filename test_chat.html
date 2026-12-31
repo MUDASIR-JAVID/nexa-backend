@@ -19,8 +19,8 @@
     <h2>🚀 Nexa Real-Time Chat & AI Swarm</h2>
 
     <div class="controls">
-        <input type="number" id="roomId" value="1" placeholder="Room ID" style="width: 80px;">
-        <input type="number" id="userId" value="10" placeholder="User ID" style="width: 80px;">
+        <input type="number" id="roomId" value="2" placeholder="Room ID" style="width: 80px;">
+        <input type="text" id="tokenInput" placeholder="Yahan JWT Token paste karo" style="flex: 1;">
         <button onclick="connectWS()">Connect</button>
         <span id="status" style="align-self: center; color: #ff6b6b;">Disconnected</span>
     </div>
@@ -37,8 +37,18 @@
 
         function connectWS() {
             const roomId = document.getElementById("roomId").value;
-            const userId = document.getElementById("userId").value;
-            ws = new WebSocket(`ws://127.0.0.1:8000/ws/${roomId}/${userId}`);
+            const jwtToken = document.getElementById("tokenInput").value.trim();
+
+            if (!jwtToken) {
+                alert("Pehle Swagger (/login) se access_token copy karke yahan paste karo!");
+                return;
+            }
+
+            if (ws) {
+                ws.close();
+            }
+
+            ws = new WebSocket(`ws://127.0.0.1:8000/ws/${roomId}?token=${jwtToken}`);
 
             ws.onopen = () => {
                 document.getElementById("status").innerText = "Connected ✅";
@@ -67,15 +77,16 @@
                 chatBox.scrollTop = chatBox.scrollHeight;
             };
 
-            ws.onclose = () => {
-                document.getElementById("status").innerText = "Disconnected ❌";
+            ws.onclose = (event) => {
+                const reason = event.reason ? ` (${event.reason})` : "";
+                document.getElementById("status").innerText = `Disconnected ❌${reason}`;
                 document.getElementById("status").style.color = "#ff6b6b";
             };
         }
 
         function sendMessage() {
             const input = document.getElementById("msgInput");
-            if (ws && input.value.trim() !== "") {
+            if (ws && ws.readyState === WebSocket.OPEN && input.value.trim() !== "") {
                 ws.send(JSON.stringify({ type: "message", content: input.value }));
                 input.value = "";
             }

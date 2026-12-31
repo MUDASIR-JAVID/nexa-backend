@@ -5,6 +5,8 @@ from typing import Dict, List
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends
 from sqlalchemy.orm import Session
 from datetime import datetime, timezone
+from fastapi import Query
+from .. import oauth2
 
 import os
 import shutil
@@ -61,17 +63,38 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
-@router.websocket("/ws/{room_id}/{user_id}")
+@router.websocket("/ws/{room_id}")
 async def websocket_endpoint(
-    websocket: WebSocket, room_id: int, user_id: int, db: Session = Depends(get_db)
+    websocket: WebSocket,
+    room_id: int,
+    token: str = Query(...),
+    db: Session = Depends(get_db),
 ):
+    # 0. JWT Token verify karo
+    current_user = oauth2.get_user_from_ws_token(token, db)
+    if not current_user:
+        await websocket.close(code=1008, reason="Invalid or expired token")
+        return
+
+    # Room membership check karo
+    is_member = (
+        db.query(models.RoomMember)
+        .filter(
+            models.RoomMember.room_id == room_id,
+            models.RoomMember.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not is_member:
+        await websocket.close(code=1008, reason="Aap is room ke member nahi hain")
+        return
+
+    user_id = current_user.id
     await manager.connect(room_id, websocket)
 
     # 1. User ko online mark karo
-    user = db.query(models.User).filter(models.User.id == user_id).first()
-    if user:
-        user.is_online = True
-        db.commit()
+    current_user.is_online = True
+    db.commit()
 
     # 2. Offline Pending Messages deliver karo (Store-and-Forward)
     pending_messages = (
@@ -385,9 +408,9 @@ async def websocket_endpoint(
 
     except (WebSocketDisconnect, RuntimeError):
         manager.disconnect(room_id, websocket)
-        if user:
-            user.is_online = False
-            user.last_seen = datetime.now(timezone.utc)
+        if current_user:
+            current_user.is_online = False
+            current_user.last_seen = datetime.now(timezone.utc)
             db.commit()
 
 

@@ -16,12 +16,13 @@ services:
       - SECRET_KEY=${SECRET_KEY}
       - ALGORITHM=${ALGORITHM}
       - ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS}
 
   postgres:
     image: postgres:15
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: photomath4321
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD}
       POSTGRES_DB: fastapi
     ports:
       - "5432:5432"

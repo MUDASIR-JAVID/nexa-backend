@@ -3,6 +3,11 @@ from fastapi.middleware.cors import CORSMiddleware
 import os
 from fastapi.staticfiles import StaticFiles
 
+from fastapi import Depends, HTTPException, status
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+from .database import get_db
+
 from .routers import user, auth, status, groups, chat, documents
 
 app = FastAPI(
@@ -11,7 +16,14 @@ app = FastAPI(
     version="1.0.0",
 )
 
-origins = ["*"]
+origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://127.0.0.1:5500,http://localhost:5500,http://127.0.0.1:8000,http://localhost:8000",
+    ).split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
@@ -40,3 +52,15 @@ app.include_router(documents.router)
 @app.get("/")
 def root():
     return {"message": "Welcome to Nexa API - Server is running!"}
+
+
+@app.get("/health", tags=["Health"])
+def health_check(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+        return {"status": "ok", "database": "connected"}
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database connection failed",
+        )
