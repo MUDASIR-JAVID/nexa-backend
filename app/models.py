@@ -16,6 +16,7 @@ class User(Base):
     phone_number = Column(String, nullable=True)
     is_online = Column(Boolean, server_default="FALSE", nullable=False)
     last_seen = Column(TIMESTAMP(timezone=True), nullable=True)
+    shadow_enabled = Column(Boolean, server_default="FALSE", nullable=False)
     created_at = Column(
         TIMESTAMP(timezone=True), nullable=False, server_default=text("now()")
     )

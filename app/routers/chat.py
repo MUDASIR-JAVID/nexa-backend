@@ -1,3 +1,4 @@
+from ..agents.shadow import run_shadow_proxy
 import json
 import asyncio
 from typing import Dict, List
@@ -307,6 +308,78 @@ async def websocket_endpoint(
                     }
 
                 await manager.broadcast(room_id, ai_reply)
+                # --- SHADOW PROXY AUTO-TRIGGER (Jab Swarm @mention na ho) ---
+            else:
+                # Room ke wo members dhoondo jo OFFLINE hain aur jin ka Shadow ON hai
+                offline_shadow_users = (
+                    db.query(models.User)
+                    .join(
+                        models.RoomMember, models.User.id == models.RoomMember.user_id
+                    )
+                    .filter(
+                        models.RoomMember.room_id == room_id,
+                        models.User.id != user_id,
+                        models.User.is_online == False,
+                        models.User.shadow_enabled == True,
+                    )
+                    .all()
+                )
+
+                for target_user in offline_shadow_users:
+                    try:
+                        shadow_text = await asyncio.to_thread(
+                            run_shadow_proxy,
+                            room_id,
+                            target_user.username or f"User {target_user.id}",
+                            content,
+                        )
+
+                        # 1. Temporary Cloud DB mein save karo (Store-and-Forward)
+                        shadow_msg = models.Message(
+                            room_id=room_id,
+                            sender_id=None,
+                            sender_type="shadow",
+                            agent_name=f"Shadow ({target_user.username})",
+                            content=shadow_text,
+                            message_type="text",
+                        )
+                        db.add(shadow_msg)
+                        db.commit()
+                        db.refresh(shadow_msg)
+
+                        # 2. Room ke saare members ke liye PendingDelivery banao
+                        all_members = (
+                            db.query(models.RoomMember)
+                            .filter(models.RoomMember.room_id == room_id)
+                            .all()
+                        )
+                        for member in all_members:
+                            db.add(
+                                models.PendingDelivery(
+                                    message_id=shadow_msg.id,
+                                    user_id=member.user_id,
+                                )
+                            )
+                        db.commit()
+
+                        # 3. Broadcast karo
+                        await manager.broadcast(
+                            room_id,
+                            {
+                                "type": "message",
+                                "id": shadow_msg.id,
+                                "room_id": room_id,
+                                "sender_id": None,
+                                "sender_type": "shadow",
+                                "agent_name": shadow_msg.agent_name,
+                                "content": shadow_msg.content,
+                                "message_type": "text",
+                                "created_at": shadow_msg.created_at.isoformat(),
+                            },
+                        )
+                    except Exception as e:
+                        print(f"Shadow Proxy Error for user {target_user.id}: {e}")
+
                 if websocket not in manager.active_connections.get(room_id, []):
                     break
 
