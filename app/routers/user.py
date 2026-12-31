@@ -1,3 +1,4 @@
+from sqlalchemy import or_
 from .. import models, schemas, utils, oauth2
 from fastapi import Body, FastAPI, Response, status, HTTPException, Depends, APIRouter
 from sqlalchemy.orm import Session
@@ -20,6 +21,35 @@ def create_user(user: schemas.UserCreate, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(new_user)
     return new_user
+
+
+@router.get("/search")
+def search_users(
+    q: str,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(oauth2.get_current_user),
+):
+    users = (
+        db.query(models.User)
+        .filter(
+            models.User.id != current_user.id,
+            or_(
+                models.User.username.ilike(f"%{q}%"),
+                models.User.email.ilike(f"%{q}%"),
+            ),
+        )
+        .limit(20)
+        .all()
+    )
+    return [
+        {
+            "id": u.id,
+            "username": u.username,
+            "email": u.email,
+            "is_online": u.is_online,
+        }
+        for u in users
+    ]
 
 
 @router.get("/{id}", response_model=schemas.UserOut)
