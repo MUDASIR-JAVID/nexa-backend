@@ -17,6 +17,8 @@ class User(Base):
     is_online = Column(Boolean, server_default="FALSE", nullable=False)
     last_seen = Column(TIMESTAMP(timezone=True), nullable=True)
     shadow_enabled = Column(Boolean, server_default="FALSE", nullable=False)
+    bio = Column(String, nullable=True, server_default="Hey there! I am using Nexa.")
+    profile_pic_url = Column(String, nullable=True)
     created_at = Column(
         TIMESTAMP(timezone=True), nullable=False, server_default=text("now()")
     )
@@ -130,4 +132,19 @@ class PendingDelivery(Base):
     )
     user_id = Column(
         Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+
+
+class StatusView(Base):
+    __tablename__ = "status_views"
+
+    id = Column(Integer, primary_key=True, index=True)
+    status_id = Column(
+        Integer, ForeignKey("statuses.id", ondelete="CASCADE"), nullable=False
+    )
+    viewer_id = Column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    viewed_at = Column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=text("now()")
     )

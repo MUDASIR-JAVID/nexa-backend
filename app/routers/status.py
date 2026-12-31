@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
@@ -69,3 +69,78 @@ def delete_status(
     status_query.delete(synchronize_session=False)
     db.commit()
     return None
+
+
+# 1. Status ko "viewed" mark karna
+@router.post("/{status_id}/view")
+def mark_status_viewed(
+    status_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(oauth2.get_current_user),
+):
+    status_item = db.query(models.Status).filter(models.Status.id == status_id).first()
+    if not status_item:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Status nahi mila.",
+        )
+
+    # Apna khud ka status view count nahi karna
+    if status_item.user_id == current_user.id:
+        return {"message": "Apna status view count nahi hota."}
+
+    # Check karo kahin pehle se view to nahi kiya hua
+    already_viewed = (
+        db.query(models.StatusView)
+        .filter(
+            models.StatusView.status_id == status_id,
+            models.StatusView.viewer_id == current_user.id,
+        )
+        .first()
+    )
+    if not already_viewed:
+        db.add(models.StatusView(status_id=status_id, viewer_id=current_user.id))
+        db.commit()
+
+    return {"message": "Status view record ho gaya."}
+
+
+# 2. Status ke viewers ki list aur count dekhna (Sirf Owner ke liye)
+@router.get("/{status_id}/views")
+def get_status_views(
+    status_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(oauth2.get_current_user),
+):
+    status_item = db.query(models.Status).filter(models.Status.id == status_id).first()
+    if not status_item:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Status nahi mila.",
+        )
+
+    if status_item.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sirf status ka owner hi viewers dekh sakta hai.",
+        )
+
+    views = (
+        db.query(models.User, models.StatusView.viewed_at)
+        .join(models.StatusView, models.User.id == models.StatusView.viewer_id)
+        .filter(models.StatusView.status_id == status_id)
+        .all()
+    )
+
+    return {
+        "status_id": status_id,
+        "total_views": len(views),
+        "viewers": [
+            {
+                "user_id": user.id,
+                "username": user.username,
+                "viewed_at": viewed_at.isoformat(),
+            }
+            for user, viewed_at in views
+        ],
+    }
