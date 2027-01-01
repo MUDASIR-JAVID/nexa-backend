@@ -1,32 +1,47 @@
-from ..agents.shadow import run_shadow_proxy
-import json
 import asyncio
-from typing import Dict, List
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends
-from sqlalchemy.orm import Session
-from datetime import datetime, timezone
-from fastapi import Query
-from .. import oauth2
-
+import json
 import os
+import re
 import shutil
+import traceback
 import uuid
+from datetime import datetime, timezone
+from typing import Dict, List
+
 from fastapi import (
     APIRouter,
-    WebSocket,
-    WebSocketDisconnect,
     Depends,
-    UploadFile,
     File,
     Form,
+    Query,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
 )
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
+from .. import models, oauth2
+from ..agents.shadow import run_shadow_proxy
 from ..agents.swarm import run_nexa_swarm
-
-from .. import models
 from ..database import get_db
+from ..ml.intent_router import route_message
 
 router = APIRouter(tags=["Real-Time Chat (WebSockets)"])
+
+
+def _safe_int(value):
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _clean_ws_token(raw_token: str) -> str:
+    token = (raw_token or "").strip().strip('"').strip("'")
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    return token
 
 
 class ConnectionManager:
@@ -47,17 +62,21 @@ class ConnectionManager:
                 del self.active_connections[room_id]
 
     async def broadcast(self, room_id: int, message: dict):
-        if room_id in self.active_connections:
-            dead_connections = []
-            for connection in self.active_connections[room_id]:
-                try:
-                    await connection.send_json(message)
-                except Exception:
-                    dead_connections.append(connection)
+        connections = list(self.active_connections.get(room_id, []))
+        if not connections:
+            return
 
-            # Dead connections ko list se hata do
-            for dead in dead_connections:
-                self.disconnect(room_id, dead)
+        dead_connections = []
+        for connection in connections:
+            try:
+                await connection.send_json(message)
+            except Exception as e:
+                print(f"[WS BROADCAST ERROR] room={room_id}: {e}")
+                dead_connections.append(connection)
+
+        # Dead connections ko list se hata do
+        for dead in dead_connections:
+            self.disconnect(room_id, dead)
 
 
 manager = ConnectionManager()
@@ -70,94 +89,135 @@ async def websocket_endpoint(
     token: str = Query(...),
     db: Session = Depends(get_db),
 ):
-    # 0. JWT Token verify karo
-    current_user = oauth2.get_user_from_ws_token(token, db)
+    # 0. JWT Token saaf karke verify karo
+    clean_token = _clean_ws_token(token)
+    try:
+        current_user = oauth2.get_user_from_ws_token(clean_token, db)
+    except Exception as e:
+        db.rollback()
+        print(f"[WS REJECT] Token check error for room={room_id}: {e}")
+        await websocket.close(code=1008, reason="Token verification failed")
+        return
+
     if not current_user:
+        print(f"[WS REJECT] Invalid/expired token for room={room_id}")
         await websocket.close(code=1008, reason="Invalid or expired token")
         return
 
     # Room membership check karo
-    is_member = (
-        db.query(models.RoomMember)
-        .filter(
-            models.RoomMember.room_id == room_id,
-            models.RoomMember.user_id == current_user.id,
+    try:
+        is_member = (
+            db.query(models.RoomMember)
+            .filter(
+                models.RoomMember.room_id == room_id,
+                models.RoomMember.user_id == current_user.id,
+            )
+            .first()
         )
-        .first()
-    )
+    except SQLAlchemyError as e:
+        db.rollback()
+        print(f"[WS REJECT] Membership check DB error for room={room_id}: {e}")
+        await websocket.close(code=1011, reason="Database error")
+        return
+
     if not is_member:
+        print(
+            f"[WS REJECT] User id={current_user.id} room={room_id} ka member nahi hai"
+        )
         await websocket.close(code=1008, reason="Aap is room ke member nahi hain")
         return
 
     user_id = current_user.id
     await manager.connect(room_id, websocket)
-
-    # 1. User ko online mark karo
-    current_user.is_online = True
-    db.commit()
-
-    # 2. Offline Pending Messages deliver karo (Store-and-Forward)
-    pending_messages = (
-        db.query(models.Message)
-        .join(
-            models.PendingDelivery,
-            models.Message.id == models.PendingDelivery.message_id,
-        )
-        .filter(
-            models.Message.room_id == room_id, models.PendingDelivery.user_id == user_id
-        )
-        .order_by(models.Message.created_at.asc())
-        .all()
-    )
-    for msg in pending_messages:
-        await websocket.send_json(
-            {
-                "type": "message",
-                "id": msg.id,
-                "room_id": msg.room_id,
-                "sender_id": msg.sender_id,
-                "sender_type": msg.sender_type,
-                "agent_name": msg.agent_name,
-                "content": msg.content,
-                "message_type": msg.message_type,
-                "created_at": msg.created_at.isoformat(),
-            }
-        )
+    print(f"[WS CONNECT] user_id={user_id} room_id={room_id}")
 
     try:
+        # 1. User ko online mark karo
+        try:
+            current_user.is_online = True
+            db.commit()
+        except SQLAlchemyError as e:
+            db.rollback()
+            print(f"[WS DB ERROR] online status update failed: {e}")
+
+        # 2. Offline Pending Messages deliver karo (Store-and-Forward)
+        try:
+            pending_messages = (
+                db.query(models.Message)
+                .join(
+                    models.PendingDelivery,
+                    models.Message.id == models.PendingDelivery.message_id,
+                )
+                .filter(
+                    models.Message.room_id == room_id,
+                    models.PendingDelivery.user_id == user_id,
+                )
+                .order_by(models.Message.created_at.asc())
+                .all()
+            )
+        except SQLAlchemyError as e:
+            db.rollback()
+            print(f"[WS DB ERROR] pending messages fetch failed: {e}")
+            pending_messages = []
+
+        for msg in pending_messages:
+            await websocket.send_json(
+                {
+                    "type": "message",
+                    "id": msg.id,
+                    "room_id": msg.room_id,
+                    "sender_id": msg.sender_id,
+                    "sender_type": msg.sender_type,
+                    "agent_name": msg.agent_name,
+                    "content": msg.content,
+                    "message_type": msg.message_type,
+                    "created_at": (
+                        msg.created_at.isoformat()
+                        if msg.created_at
+                        else datetime.now(timezone.utc).isoformat()
+                    ),
+                }
+            )
+
         while True:
             raw_data = await websocket.receive_text()
 
-            # JSON parse karo (agar plain text ho to normal message treat karo)
+            # JSON parse karo (agar plain text ya non-dict JSON ho to normal message treat karo)
             try:
                 incoming = json.loads(raw_data)
+                if not isinstance(incoming, dict):
+                    incoming = {"type": "message", "content": str(incoming)}
             except json.JSONDecodeError:
                 incoming = {"type": "message", "content": raw_data}
 
             # --- CASE A: DELIVERY ACKNOWLEDGMENT (ACK) ---
             if incoming.get("type") == "ack":
-                msg_id = incoming.get("message_id")
-                if msg_id:
-                    # Is user ki pending delivery delete karo
-                    db.query(models.PendingDelivery).filter(
-                        models.PendingDelivery.message_id == msg_id,
-                        models.PendingDelivery.user_id == user_id,
-                    ).delete()
-                    db.commit()
-
-                    # Check karo kya kisi aur member ko abhi deliver hona baqi hai?
-                    remaining = (
-                        db.query(models.PendingDelivery)
-                        .filter(models.PendingDelivery.message_id == msg_id)
-                        .count()
-                    )
-
-                    # Agar sab ko deliver ho gaya, to Cloud DB se message DELETE kar do!
-                    if remaining == 0:
-                        db.query(models.Message).filter(
-                            models.Message.id == msg_id
+                msg_id = _safe_int(incoming.get("message_id"))
+                if msg_id is not None:
+                    try:
+                        # Is user ki pending delivery delete karo
+                        db.query(models.PendingDelivery).filter(
+                            models.PendingDelivery.message_id == msg_id,
+                            models.PendingDelivery.user_id == user_id,
                         ).delete()
+                        db.flush()
+
+                        # Check karo kya kisi aur member ko abhi deliver hona baqi hai?
+                        remaining = (
+                            db.query(models.PendingDelivery)
+                            .filter(models.PendingDelivery.message_id == msg_id)
+                            .count()
+                        )
+
+                        # Agar sab ko deliver ho gaya, to Cloud DB se message DELETE kar do!
+                        if remaining == 0:
+                            db.query(models.Message).filter(
+                                models.Message.id == msg_id
+                            ).delete()
                         db.commit()
+                    except SQLAlchemyError as e:
+                        db.rollback()
+                        print(f"[WS DB ERROR] ack failed for msg_id={msg_id}: {e}")
                 continue
 
             # --- CASE A2: TYPING INDICATOR ---
@@ -188,18 +248,21 @@ async def websocket_endpoint(
 
             # --- CASE A4: DELETE FOR EVERYONE ---
             if incoming.get("type") == "delete":
-                msg_id = incoming.get("message_id")
-                if msg_id:
-                    # Agar message abhi Cloud DB mein pending hai to delete kar do
-                    db.query(models.PendingDelivery).filter(
-                        models.PendingDelivery.message_id == msg_id
-                    ).delete()
-                    db.query(models.Message).filter(
-                        models.Message.id == msg_id,
-                        models.Message.sender_id
-                        == user_id,  # Sirf apna message delete kar sake
-                    ).delete()
-                    db.commit()
+                msg_id = _safe_int(incoming.get("message_id"))
+                if msg_id is not None:
+                    try:
+                        # Agar message abhi Cloud DB mein pending hai to delete kar do
+                        db.query(models.PendingDelivery).filter(
+                            models.PendingDelivery.message_id == msg_id
+                        ).delete()
+                        db.query(models.Message).filter(
+                            models.Message.id == msg_id,
+                            models.Message.sender_id == user_id,
+                        ).delete()
+                        db.commit()
+                    except SQLAlchemyError as e:
+                        db.rollback()
+                        print(f"[WS DB ERROR] delete failed for msg_id={msg_id}: {e}")
 
                 # Sab online members ko batao ke yeh message delete kar dein
                 await manager.broadcast(
@@ -222,41 +285,72 @@ async def websocket_endpoint(
                         "room_id": room_id,
                         "message_id": incoming.get("message_id"),
                         "user_id": user_id,
-                        "emoji": incoming.get("emoji"),  # e.g., "👍", "❤️", "😂"
+                        "emoji": incoming.get("emoji"),
                     },
                 )
                 continue
 
             # --- CASE B: NAYA MESSAGE ---
-            content = incoming.get("content", "")
-            new_message = models.Message(
-                room_id=room_id,
-                sender_id=user_id,
-                sender_type="user",
-                content=content,
-                message_type=incoming.get("message_type", "text"),
-                reply_to_id=incoming.get("reply_to_id"),
+            raw_content = incoming.get("content")
+            content = (
+                raw_content if isinstance(raw_content, str) else str(raw_content or "")
             )
-            db.add(new_message)
-            db.commit()
-            db.refresh(new_message)
+            message_type = incoming.get("message_type") or "text"
 
-            # Room ke baaki sab members ke liye PendingDelivery create karo
-            other_members = (
-                db.query(models.RoomMember)
-                .filter(
-                    models.RoomMember.room_id == room_id,
-                    models.RoomMember.user_id != user_id,
-                )
-                .all()
-            )
-            for member in other_members:
-                db.add(
-                    models.PendingDelivery(
-                        message_id=new_message.id, user_id=member.user_id
+            reply_to_id = _safe_int(incoming.get("reply_to_id"))
+            if reply_to_id is not None:
+                try:
+                    exists = (
+                        db.query(models.Message.id)
+                        .filter(models.Message.id == reply_to_id)
+                        .first()
                     )
+                    if not exists:
+                        reply_to_id = None
+                except SQLAlchemyError:
+                    db.rollback()
+                    reply_to_id = None
+
+            try:
+                new_message = models.Message(
+                    room_id=room_id,
+                    sender_id=user_id,
+                    sender_type="user",
+                    content=content,
+                    message_type=message_type,
+                    reply_to_id=reply_to_id,
                 )
-            db.commit()
+                db.add(new_message)
+                db.flush()
+
+                # Room ke baaki sab members ke liye PendingDelivery create karo
+                other_members = (
+                    db.query(models.RoomMember)
+                    .filter(
+                        models.RoomMember.room_id == room_id,
+                        models.RoomMember.user_id != user_id,
+                    )
+                    .all()
+                )
+                for member in other_members:
+                    db.add(
+                        models.PendingDelivery(
+                            message_id=new_message.id, user_id=member.user_id
+                        )
+                    )
+                db.commit()
+                db.refresh(new_message)
+            except SQLAlchemyError as e:
+                db.rollback()
+                print(f"[WS DB ERROR] message save failed in room={room_id}: {e}")
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "room_id": room_id,
+                        "content": "Message save karte waqt DB error aaya, connection active hai.",
+                    }
+                )
+                continue
 
             # Real-time broadcast karo
             payload = {
@@ -267,17 +361,48 @@ async def websocket_endpoint(
                 "sender_type": "user",
                 "content": new_message.content,
                 "message_type": new_message.message_type,
-                "created_at": new_message.created_at.isoformat(),
+                "created_at": (
+                    new_message.created_at.isoformat()
+                    if new_message.created_at
+                    else datetime.now(timezone.utc).isoformat()
+                ),
                 "reply_to_id": new_message.reply_to_id,
             }
             await manager.broadcast(room_id, payload)
 
-            # Real Multi-Agent Swarm Trigger
-            # Real Multi-Agent Swarm Trigger (WhatsApp Store-and-Forward ke saath)
-            if "@" in content:
+            # --- ML INTENT ROUTER + MULTI-AGENT SWARM TRIGGER ---
+            route = {
+                "agent": None,
+                "agent_name": None,
+                "confidence": 0.0,
+                "source": "skipped",
+            }
+            has_manual_mention = False
+
+            if new_message.message_type == "text" and content.strip():
                 try:
+                    route = await asyncio.to_thread(route_message, content)
+                except Exception as e:
+                    print(f"[IntentRouter ERROR] {e}")
+
+                has_manual_mention = bool(re.search(r"(?:^|\s)@[A-Za-z_]\w*", content))
+                print(
+                    f"[IntentRouter] msg='{content}' -> agent={route['agent']} "
+                    f"conf={route['confidence']} source={route['source']}"
+                )
+
+            should_trigger_swarm = bool(route["agent"]) or has_manual_mention
+
+            if should_trigger_swarm:
+                try:
+                    # Agar ML ne route kiya ho (manual @mention na ho) to @Agent tag prepend karo
+                    if route["agent"] and route["source"] == "ml":
+                        swarm_input = f"@{route['agent_name']} {content}"
+                    else:
+                        swarm_input = content
+
                     ai_result = await asyncio.to_thread(
-                        run_nexa_swarm, room_id, content
+                        run_nexa_swarm, room_id, swarm_input
                     )
 
                     # 1. AI Reply ko temporary Cloud DB mein save karo
@@ -290,8 +415,7 @@ async def websocket_endpoint(
                         message_type="text",
                     )
                     db.add(ai_message)
-                    db.commit()
-                    db.refresh(ai_message)
+                    db.flush()
 
                     # 2. Room ke SAARE members ke liye PendingDelivery banao
                     all_members = (
@@ -306,6 +430,7 @@ async def websocket_endpoint(
                             )
                         )
                     db.commit()
+                    db.refresh(ai_message)
 
                     # 3. Broadcast karo (id ke saath taake frontend ACK bhej sake)
                     ai_reply = {
@@ -317,9 +442,17 @@ async def websocket_endpoint(
                         "agent_name": ai_message.agent_name,
                         "content": ai_message.content,
                         "message_type": "text",
-                        "created_at": ai_message.created_at.isoformat(),
+                        "created_at": (
+                            ai_message.created_at.isoformat()
+                            if ai_message.created_at
+                            else datetime.now(timezone.utc).isoformat()
+                        ),
+                        "route_source": route["source"],
+                        "route_confidence": route["confidence"],
                     }
                 except Exception as e:
+                    db.rollback()
+                    print(f"[Swarm ERROR] room={room_id}: {e}")
                     ai_reply = {
                         "type": "message",
                         "room_id": room_id,
@@ -331,29 +464,36 @@ async def websocket_endpoint(
                     }
 
                 await manager.broadcast(room_id, ai_reply)
-                # --- SHADOW PROXY AUTO-TRIGGER (Jab Swarm @mention na ho) ---
+
+            # --- SHADOW PROXY AUTO-TRIGGER (Jab AI agent trigger na ho) ---
             else:
-                # Room ke wo members dhoondo jo OFFLINE hain aur jin ka Shadow ON hai
-                offline_shadow_users = (
-                    db.query(models.User)
-                    .join(
-                        models.RoomMember, models.User.id == models.RoomMember.user_id
+                try:
+                    offline_shadow_users = (
+                        db.query(models.User)
+                        .join(
+                            models.RoomMember,
+                            models.User.id == models.RoomMember.user_id,
+                        )
+                        .filter(
+                            models.RoomMember.room_id == room_id,
+                            models.User.id != user_id,
+                            models.User.is_online == False,
+                            models.User.shadow_enabled == True,
+                        )
+                        .all()
                     )
-                    .filter(
-                        models.RoomMember.room_id == room_id,
-                        models.User.id != user_id,
-                        models.User.is_online == False,
-                        models.User.shadow_enabled == True,
-                    )
-                    .all()
-                )
+                except SQLAlchemyError as e:
+                    db.rollback()
+                    print(f"[WS DB ERROR] shadow user lookup failed: {e}")
+                    offline_shadow_users = []
 
                 for target_user in offline_shadow_users:
                     try:
+                        target_label = target_user.username or f"User {target_user.id}"
                         shadow_text = await asyncio.to_thread(
                             run_shadow_proxy,
                             room_id,
-                            target_user.username or f"User {target_user.id}",
+                            target_label,
                             content,
                         )
 
@@ -362,13 +502,12 @@ async def websocket_endpoint(
                             room_id=room_id,
                             sender_id=None,
                             sender_type="shadow",
-                            agent_name=f"Shadow ({target_user.username})",
+                            agent_name=f"Shadow ({target_label})",
                             content=shadow_text,
                             message_type="text",
                         )
                         db.add(shadow_msg)
-                        db.commit()
-                        db.refresh(shadow_msg)
+                        db.flush()
 
                         # 2. Room ke saare members ke liye PendingDelivery banao
                         all_members = (
@@ -384,6 +523,7 @@ async def websocket_endpoint(
                                 )
                             )
                         db.commit()
+                        db.refresh(shadow_msg)
 
                         # 3. Broadcast karo
                         await manager.broadcast(
@@ -397,21 +537,36 @@ async def websocket_endpoint(
                                 "agent_name": shadow_msg.agent_name,
                                 "content": shadow_msg.content,
                                 "message_type": "text",
-                                "created_at": shadow_msg.created_at.isoformat(),
+                                "created_at": (
+                                    shadow_msg.created_at.isoformat()
+                                    if shadow_msg.created_at
+                                    else datetime.now(timezone.utc).isoformat()
+                                ),
                             },
                         )
                     except Exception as e:
+                        db.rollback()
                         print(f"Shadow Proxy Error for user {target_user.id}: {e}")
 
-                if websocket not in manager.active_connections.get(room_id, []):
-                    break
-
     except (WebSocketDisconnect, RuntimeError):
+        print(f"[WS DISCONNECT] user_id={user_id} room_id={room_id}")
+    except Exception as e:
+        print(f"[WS ERROR] user_id={user_id} room_id={room_id}: {e}")
+        traceback.print_exc()
+    finally:
         manager.disconnect(room_id, websocket)
-        if current_user:
-            current_user.is_online = False
-            current_user.last_seen = datetime.now(timezone.utc)
+        try:
+            db.rollback()
+            db.query(models.User).filter(models.User.id == user_id).update(
+                {
+                    "is_online": False,
+                    "last_seen": datetime.now(timezone.utc),
+                }
+            )
             db.commit()
+        except Exception as e:
+            db.rollback()
+            print(f"[WS CLEANUP ERROR] user_id={user_id}: {e}")
 
 
 # Chat Media Sharing Endpoint Add
@@ -426,7 +581,7 @@ async def upload_chat_media(
     file: UploadFile = File(...),
 ):
     # Unique filename banao taake overwrite na ho
-    ext = os.path.splitext(file.filename)[1]
+    ext = os.path.splitext(file.filename or "")[1]
     unique_name = f"room_{room_id}_{uuid.uuid4().hex}{ext}"
     file_path = os.path.join(CHAT_MEDIA_DIR, unique_name)
 
