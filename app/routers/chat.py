@@ -5,7 +5,8 @@ import re
 import traceback
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, List
+from typing import Dict, List, Optional
+from pydantic import BaseModel, Field
 
 from fastapi import (
     APIRouter,
@@ -34,6 +35,7 @@ from ..services.media_ingestion import (
     MAX_UPLOAD_BYTES,
     process_uploaded_media,
 )
+from ..agents.recap import run_recap_agent
 
 router = APIRouter(tags=["Real-Time Chat (WebSockets)"])
 
@@ -407,7 +409,7 @@ async def websocket_endpoint(
             }
             await manager.broadcast(room_id, payload)
 
-            # --- ML INTENT ROUTER + MULTI-AGENT SWARM TRIGGER ---
+            # --- ML INTENT ROUTER + @RECAP + MULTI-AGENT SWARM TRIGGER ---
             route = {
                 "agent": None,
                 "agent_name": None,
@@ -415,32 +417,82 @@ async def websocket_endpoint(
                 "source": "skipped",
             }
             has_manual_mention = False
+            is_recap_mention = False
 
             if new_message.message_type == "text" and content.strip():
-                try:
-                    route = await asyncio.to_thread(route_message, content)
-                except Exception as e:
-                    print(f"[IntentRouter ERROR] {e}")
-
-                has_manual_mention = bool(re.search(r"(?:^|\s)@[A-Za-z_]\w*", content))
-                print(
-                    f"[IntentRouter] msg='{content}' -> agent={route['agent']} "
-                    f"conf={route['confidence']} source={route['source']}"
+                is_recap_mention = bool(
+                    re.search(r"(?:^|\s)@recap\b", content, flags=re.IGNORECASE)
                 )
+                if is_recap_mention:
+                    route = {
+                        "agent": "recap",
+                        "agent_name": "Recap",
+                        "confidence": 1.0,
+                        "source": "mention",
+                    }
+                    print(f"[RecapTrigger] room={room_id} msg='{content}'")
+                else:
+                    try:
+                        route = await asyncio.to_thread(route_message, content)
+                    except Exception as e:
+                        print(f"[IntentRouter ERROR] {e}")
 
-            should_trigger_swarm = bool(route["agent"]) or has_manual_mention
+                    has_manual_mention = bool(
+                        re.search(r"(?:^|\s)@[A-Za-z_]\w*", content)
+                    )
+                    print(
+                        f"[IntentRouter] msg='{content}' -> agent={route['agent']} "
+                        f"conf={route['confidence']} source={route['source']}"
+                    )
+
+            should_trigger_swarm = (
+                is_recap_mention or bool(route["agent"]) or has_manual_mention
+            )
 
             if should_trigger_swarm:
                 try:
-                    # Agar ML ne route kiya ho (manual @mention na ho) to @Agent tag prepend karo
-                    if route["agent"] and route["source"] == "ml":
-                        swarm_input = f"@{route['agent_name']} {content}"
-                    else:
-                        swarm_input = content
+                    if is_recap_mention:
+                        raw_ws_messages = incoming.get("messages")
+                        ws_client_messages = (
+                            raw_ws_messages
+                            if isinstance(raw_ws_messages, list)
+                            else None
+                        )
+                        raw_ws_sender = incoming.get("target_sender")
+                        ws_target_sender = (
+                            raw_ws_sender.strip()
+                            if isinstance(raw_ws_sender, str) and raw_ws_sender.strip()
+                            else None
+                        )
+                        raw_ws_limit = _safe_int(incoming.get("limit"))
+                        ws_limit = (
+                            max(1, min(raw_ws_limit, 100))
+                            if raw_ws_limit is not None
+                            else 40
+                        )
+                        ws_include_rag = incoming.get("include_rag_context", True)
+                        if not isinstance(ws_include_rag, bool):
+                            ws_include_rag = True
 
-                    ai_result = await asyncio.to_thread(
-                        run_nexa_swarm, room_id, swarm_input
-                    )
+                        ai_result = await asyncio.to_thread(
+                            run_recap_agent,
+                            room_id=room_id,
+                            query_text=content,
+                            client_messages=ws_client_messages,
+                            target_sender=ws_target_sender,
+                            limit=ws_limit,
+                            include_rag_context=ws_include_rag,
+                        )
+                    else:
+                        # Agar ML ne route kiya ho (manual @mention na ho) to @Agent tag prepend karo
+                        if route["agent"] and route["source"] == "ml":
+                            swarm_input = f"@{route['agent_name']} {content}"
+                        else:
+                            swarm_input = content
+
+                        ai_result = await asyncio.to_thread(
+                            run_nexa_swarm, room_id, swarm_input
+                        )
 
                     # 1. AI Reply ko temporary Cloud DB mein save karo
                     ai_message = models.Message(
@@ -487,9 +539,17 @@ async def websocket_endpoint(
                         "route_source": route["source"],
                         "route_confidence": route["confidence"],
                     }
+                    if is_recap_mention:
+                        ai_reply["recap_meta"] = {
+                            "messages_analyzed": ai_result.get("messages_analyzed", 0),
+                            "target_sender": ai_result.get("target_sender"),
+                            "source": ai_result.get("source"),
+                            "available_senders": ai_result.get("available_senders", []),
+                        }
                 except Exception as e:
                     db.rollback()
-                    print(f"[Swarm ERROR] room={room_id}: {e}")
+                    err_label = "Recap" if is_recap_mention else "Swarm"
+                    print(f"[{err_label} ERROR] room={room_id}: {e}")
                     ai_reply = {
                         "type": "message",
                         "room_id": room_id,
@@ -721,3 +781,67 @@ async def upload_chat_media(
         "size_bytes": total_bytes,
         "ingestion_status": "queued",
     }
+
+
+# --- Chat & Sender Recap Endpoint (Hybrid: DB Pending + Client History) ---
+
+
+class RecapMessageInput(BaseModel):
+    id: Optional[int] = None
+    sender: Optional[str] = None
+    sender_name: Optional[str] = None
+    sender_id: Optional[int] = None
+    sender_type: Optional[str] = "user"
+    agent_name: Optional[str] = None
+    content: str
+    created_at: Optional[str] = None
+
+
+class RecapRequest(BaseModel):
+    room_id: int
+    query: str = "@Recap"
+    target_sender: Optional[str] = None
+    limit: int = Field(default=40, ge=1, le=100)
+    include_rag_context: bool = True
+    messages: Optional[List[RecapMessageInput]] = None
+
+
+@router.post("/chat/recap")
+async def generate_chat_recap(
+    payload: RecapRequest,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(oauth2.get_current_user),
+):
+    if not current_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        )
+
+    is_member = (
+        db.query(models.RoomMember)
+        .filter(
+            models.RoomMember.room_id == payload.room_id,
+            models.RoomMember.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not is_member:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Aap is room ke member nahi hain",
+        )
+
+    client_msgs = (
+        [m.model_dump() for m in payload.messages] if payload.messages else None
+    )
+    result = await asyncio.to_thread(
+        run_recap_agent,
+        payload.room_id,
+        payload.query,
+        client_msgs,
+        payload.target_sender,
+        payload.limit,
+        payload.include_rag_context,
+    )
+    return result
