@@ -2,7 +2,6 @@ import asyncio
 import json
 import os
 import re
-import shutil
 import traceback
 import uuid
 from datetime import datetime, timezone
@@ -10,22 +9,31 @@ from typing import Dict, List
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     Form,
+    HTTPException,
     Query,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
+    status,
 )
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .. import models, oauth2
+from ..agents.secret_guard import scan_message_for_secrets
 from ..agents.shadow import run_shadow_proxy
 from ..agents.swarm import run_nexa_swarm
 from ..database import get_db
 from ..ml.intent_router import route_message
+from ..services.media_ingestion import (
+    ALLOWED_EXTENSIONS,
+    MAX_UPLOAD_BYTES,
+    process_uploaded_media,
+)
 
 router = APIRouter(tags=["Real-Time Chat (WebSockets)"])
 
@@ -296,6 +304,35 @@ async def websocket_endpoint(
                 raw_content if isinstance(raw_content, str) else str(raw_content or "")
             )
             message_type = incoming.get("message_type") or "text"
+
+            # --- PRIVACY & SECRET GUARD HOOK ---
+            if (
+                message_type == "text"
+                and content.strip()
+                and incoming.get("allow_sensitive") is not True
+            ):
+                guard = scan_message_for_secrets(content)
+                if guard["has_secrets"]:
+                    labels = ", ".join(guard["labels"])
+                    print(
+                        f"[SecretGuard] Blocked user_id={user_id} "
+                        f"room_id={room_id} types=[{labels}]"
+                    )
+                    await websocket.send_json(
+                        {
+                            "type": "secret_warning",
+                            "room_id": room_id,
+                            "agent_name": "@SecretGuard",
+                            "detected_types": guard["labels"],
+                            "masked_preview": guard["masked_preview"],
+                            "content": (
+                                f"Sensitive info detect hui hai ({labels}). "
+                                "Message send hone se rok diya gaya hai. "
+                                "Agar waqai bhejna ho to confirm karein."
+                            ),
+                        }
+                    )
+                    continue
 
             reply_to_id = _safe_int(incoming.get("reply_to_id"))
             if reply_to_id is not None:
@@ -569,27 +606,118 @@ async def websocket_endpoint(
             print(f"[WS CLEANUP ERROR] user_id={user_id}: {e}")
 
 
-# Chat Media Sharing Endpoint Add
+# Chat Media Sharing Endpoint (Secured + Background Ingestion Agent)
 
 CHAT_MEDIA_DIR = "uploaded_files/chat_media"
 os.makedirs(CHAT_MEDIA_DIR, exist_ok=True)
 
 
-@router.post("/chat/media/upload")
+@router.post("/chat/media/upload", status_code=status.HTTP_201_CREATED)
 async def upload_chat_media(
+    background_tasks: BackgroundTasks,
     room_id: int = Form(...),
+    is_approved_for_shadow: bool = Form(False),
     file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(oauth2.get_current_user),
 ):
-    # Unique filename banao taake overwrite na ho
-    ext = os.path.splitext(file.filename or "")[1]
-    unique_name = f"room_{room_id}_{uuid.uuid4().hex}{ext}"
+    if not current_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        )
+
+    # 1. Room membership verify karo
+    is_member = (
+        db.query(models.RoomMember)
+        .filter(
+            models.RoomMember.room_id == room_id,
+            models.RoomMember.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not is_member:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Aap is room ke member nahi hain",
+        )
+
+    # 2. Safe filename + extension whitelist check
+    safe_original_name = (
+        os.path.basename((file.filename or "").replace("\\", "/")).strip() or "upload"
+    )
+    ext = os.path.splitext(safe_original_name)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"File type '{ext or 'unknown'}' allowed nahi hai. "
+                f"Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}"
+            ),
+        )
+
+    # 3. Unique filename + streaming write with 15 MB size cap
+    unique_stem = f"room_{room_id}_{uuid.uuid4().hex}"
+    unique_name = f"{unique_stem}{ext}"
     file_path = os.path.join(CHAT_MEDIA_DIR, unique_name)
 
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    total_bytes = 0
+    chunk_size = 1024 * 1024  # 1 MB
+    try:
+        with open(file_path, "wb") as buffer:
+            while True:
+                chunk = await file.read(chunk_size)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"File size limit "
+                            f"({MAX_UPLOAD_BYTES // (1024 * 1024)} MB) exceed ho gayi."
+                        ),
+                    )
+                buffer.write(chunk)
+
+        if total_bytes == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Khali (0 byte) file upload nahi ho sakti.",
+            )
+    except HTTPException:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        raise
+    except Exception as e:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"File save error: {e}",
+        )
+    finally:
+        await file.close()
+
+    file_url = f"/media/chat_media/{unique_name}"
+
+    # 4. Background Ingestion Agent ko queue karo (HTTP response wait nahi karega)
+    background_tasks.add_task(
+        process_uploaded_media,
+        room_id=room_id,
+        user_id=current_user.id,
+        file_path=file_path,
+        original_name=safe_original_name,
+        file_url=file_url,
+        unique_stem=unique_stem,
+        is_approved_for_shadow=is_approved_for_shadow,
+        broadcast_fn=manager.broadcast,
+    )
 
     return {
-        "file_url": f"/media/chat_media/{unique_name}",
-        "file_name": file.filename,
+        "file_url": file_url,
+        "file_name": safe_original_name,
         "content_type": file.content_type,
+        "size_bytes": total_bytes,
+        "ingestion_status": "queued",
     }
