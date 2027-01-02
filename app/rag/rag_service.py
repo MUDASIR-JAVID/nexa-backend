@@ -115,11 +115,27 @@ def index_document(
     return len(chunks)
 
 
-def query_room_knowledge(room_id: int, query_text: str, top_k: int = 3) -> List[str]:
-    """Sirf us specific room ke docs aur ingested chat media se context nikalna"""
+def query_room_knowledge(
+    room_id: int,
+    query_text: str,
+    top_k: int = 3,
+    approved_for_shadow_only: bool = False,
+) -> List[str]:
+    """Room ke docs aur ingested chat media se context nikalna (optional Shadow privacy filter ke saath)."""
+    if approved_for_shadow_only:
+        where_filter = {
+            "$and": [
+                {"room_id": int(room_id)},
+                {"is_approved_for_shadow": True},
+            ]
+        }
+    else:
+        where_filter = {"room_id": int(room_id)}
+
     results = collection.query(
         query_texts=[query_text],
         n_results=top_k,
-        where={"room_id": int(room_id)},
+        where=where_filter,
     )
-    return results["documents"][0] if results["documents"] else []
+    docs = results.get("documents") or []
+    return docs[0] if docs else []

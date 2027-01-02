@@ -259,22 +259,66 @@ async def websocket_endpoint(
             # --- CASE A4: DELETE FOR EVERYONE ---
             if incoming.get("type") == "delete":
                 msg_id = _safe_int(incoming.get("message_id"))
-                if msg_id is not None:
-                    try:
-                        # Agar message abhi Cloud DB mein pending hai to delete kar do
+                if msg_id is None:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "room_id": room_id,
+                            "content": "Valid message_id required hai delete ke liye.",
+                        }
+                    )
+                    continue
+
+                try:
+                    target_msg = (
+                        db.query(models.Message)
+                        .filter(models.Message.id == msg_id)
+                        .first()
+                    )
+
+                    if target_msg is not None:
+                        if (
+                            target_msg.room_id != room_id
+                            or target_msg.sender_id != user_id
+                        ):
+                            print(
+                                f"[WS DELETE BLOCKED] user_id={user_id} room_id={room_id} "
+                                f"msg_id={msg_id} owner={target_msg.sender_id} "
+                                f"msg_room={target_msg.room_id}"
+                            )
+                            await websocket.send_json(
+                                {
+                                    "type": "error",
+                                    "room_id": room_id,
+                                    "message_id": msg_id,
+                                    "content": "Aap sirf apna bheja hua message hi delete kar sakte hain.",
+                                }
+                            )
+                            continue
+
+                        # Pending deliveries pehle hatao, flush karo, phir message delete karo
                         db.query(models.PendingDelivery).filter(
                             models.PendingDelivery.message_id == msg_id
                         ).delete()
-                        db.query(models.Message).filter(
-                            models.Message.id == msg_id,
-                            models.Message.sender_id == user_id,
-                        ).delete()
+                        db.flush()
+                        db.delete(target_msg)
                         db.commit()
-                    except SQLAlchemyError as e:
-                        db.rollback()
-                        print(f"[WS DB ERROR] delete failed for msg_id={msg_id}: {e}")
+                except SQLAlchemyError as e:
+                    db.rollback()
+                    print(f"[WS DB ERROR] delete failed for msg_id={msg_id}: {e}")
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "room_id": room_id,
+                            "message_id": msg_id,
+                            "content": "Message delete karte waqt DB error aaya.",
+                        }
+                    )
+                    continue
 
                 # Sab online members ko batao ke yeh message delete kar dein
+                # Note: Agar message ACK ho kar Cloud DB se pehle hi remove ho chuka ho,
+                # to Flutter client local SQLite se hatane se pehle sender_id == deleted_by check kare.
                 await manager.broadcast(
                     room_id,
                     {

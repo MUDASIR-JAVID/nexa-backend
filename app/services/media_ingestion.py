@@ -308,6 +308,7 @@ async def process_uploaded_media(
             "file_name": original_name,
             "file_url": file_url,
             "chunks_indexed": chunks_indexed,
+            "is_approved_for_shadow": bool(is_approved_for_shadow),
         }
         payload = await asyncio.to_thread(
             _save_ingestion_message_sync, room_id, card_text, meta
@@ -315,7 +316,8 @@ async def process_uploaded_media(
         await broadcast_fn(room_id, payload)
         print(
             f"[Ingestion] Done room_id={room_id} category={category} "
-            f"file='{original_name}' chunks={chunks_indexed}"
+            f"file='{original_name}' chunks={chunks_indexed} "
+            f"shadow_approved={bool(is_approved_for_shadow)}"
         )
 
     except Exception as e:

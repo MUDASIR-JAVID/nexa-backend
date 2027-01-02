@@ -1,10 +1,8 @@
-import chromadb
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
-from langchain_core.messages import SystemMessage, HumanMessage
-from ..config import settings
 
-# ChromaDB client (same folder jo rag_service.py use kar raha hai)
-chroma_client = chromadb.PersistentClient(path="./chroma_db")
+from ..config import settings
+from ..rag.rag_service import query_room_knowledge
 
 llm = ChatGroq(
     api_key=settings.groq_api_key,
@@ -16,22 +14,17 @@ llm = ChatGroq(
 def get_approved_shadow_context(room_id: int, query: str, top_k: int = 5) -> str:
     """ChromaDB se SIRF wahi chunks uthao jo is_approved_for_shadow=True hon."""
     try:
-        collection = chroma_client.get_or_create_collection(name="nexa_documents")
-        results = collection.query(
-            query_texts=[query],
-            n_results=top_k,
-            where={
-                "$and": [
-                    {"room_id": room_id},
-                    {"is_approved_for_shadow": True},
-                ]
-            },
+        docs = query_room_knowledge(
+            room_id=int(room_id),
+            query_text=query,
+            top_k=top_k,
+            approved_for_shadow_only=True,
         )
-        docs = results.get("documents", [[]])[0]
         if not docs:
             return ""
         return "\n---\n".join(docs)
-    except Exception:
+    except Exception as e:
+        print(f"[Shadow RAG ERROR] room={room_id}: {e}")
         return ""
 
 
